@@ -50,7 +50,7 @@ var GUEST={username:'',nama:'Tamu',peran:'tamu'};
 var S = {keg:[],fMonth:'',fJenis:'',fPlace:'',fYear:'',fArea:'',fKon:'',lap:null,spd:null,sk:'',sd:1,fTipe:'',aSort:'tipe',token:'',user:GUEST, tab:'Dashboard', month:'', data:{}, charts:[], q:'', fStatus:''};
 
 /* Token sesi admin selalu dikirim sebagai argumen pertama; server yang memvalidasi. */
-function api(fn){
+function apiRaw(fn){
   var args = [S.token||''].concat(Array.prototype.slice.call(arguments,1));
   return fetch(APP_CONFIG.API_URL,{
     method:'POST',
@@ -68,6 +68,45 @@ function api(fn){
     if(S.token&&e&&e.message&&e.message.indexOf('Sesi admin berakhir')>=0)expireSession();
     throw e;
   });
+}
+/* ---------- Cache klien & prefetch (agar pindah menu terasa instan) ---------- */
+var CACHE = {}, INFLIGHT = {}, GEN = 0;
+var CACHE_FNS = {listRecords:1,getDashboard:1,getKegiatanReport:1,getSpeedtestReport:1};   // hanya pemanggilan baca
+var WRITE_FNS = {saveRecord:1,deleteRecord:1,markMaintenanceDone:1,importAssets:1,importKegiatan:1,importSpeedtest:1,uploadBukti:1,deleteBukti:1,login:1,logout:1,changePassword:1};
+var FRESH_MS = 30000, MAX_MS = 300000;   // <30 dtk: pakai cache saja; 30 dtk-5 mnt: pakai cache + segarkan diam-diam; >5 mnt: ambil ulang
+function ckey(fn, rest){ return GEN + '|' + fn + '|' + JSON.stringify(rest) + '|' + (S.token||''); }
+function clearCache(){ CACHE = {}; GEN++; }
+function fetchCached(fn, rest, k){
+  if(INFLIGHT[k]) return INFLIGHT[k];
+  var g = GEN;
+  var p = apiRaw.apply(null, [fn].concat(rest)).then(function(d){
+    var j = JSON.stringify(d === undefined ? null : d);
+    if(g === GEN) CACHE[k] = {t: Date.now(), j: j};
+    delete INFLIGHT[k]; return j;
+  }, function(e){ delete INFLIGHT[k]; throw e; });
+  INFLIGHT[k] = p; return p;
+}
+function api(fn){
+  var rest = Array.prototype.slice.call(arguments, 1);
+  if(WRITE_FNS[fn]) return apiRaw.apply(null, arguments).then(function(r){ clearCache(); return r; });
+  if(!CACHE_FNS[fn]) return apiRaw.apply(null, arguments);
+  var k = ckey(fn, rest), c = CACHE[k], age = c ? Date.now() - c.t : 0;
+  if(c && age < MAX_MS){
+    if(age > FRESH_MS) fetchCached(fn, rest, k).catch(function(){});
+    return Promise.resolve(JSON.parse(c.j));
+  }
+  return fetchCached(fn, rest, k).then(function(j){ return JSON.parse(j); });
+}
+// Satu permintaan untuk semua daftar data (hemat 5 kali bolak-balik ke Apps Script).
+function prefetchAll(){
+  var names = ['Tugas','Aset','Maintenance','Insiden','Kegiatan','Speedtest'];
+  setTimeout(function(){
+    var g = GEN, tk = S.token || '';
+    apiRaw('listMany', names).then(function(m){
+      if(g !== GEN || tk !== (S.token || '') || !m) return;
+      names.forEach(function(n){ if(m[n]) CACHE[ckey('listRecords', [n])] = {t: Date.now(), j: JSON.stringify(m[n])}; });
+    }).catch(function(){});   // router lama tanpa listMany: abaikan saja
+  }, 400);
 }
 function loadTok(){try{return sessionStorage.getItem('monevTok')||''}catch(e){return ''}}
 function saveTok(t){try{t?sessionStorage.setItem('monevTok',t):sessionStorage.removeItem('monevTok')}catch(e){}}
@@ -92,6 +131,7 @@ api('getInit').then(function(r){
     return '<button data-t="'+t+'">'+(LABELS[t]||(SCHEMA[t]?SCHEMA[t].label:t))+'</button>'}).join('');
   $('nav').onclick=function(e){var b=e.target.closest('button');if(b)go(b.dataset.t)};
   go('Dashboard');
+  prefetchAll();
 }).catch(fail);
 
 /* ---------- Login admin / mode tamu ---------- */
@@ -122,7 +162,7 @@ function openLogin(){
     b.disabled=true;b.textContent='Memeriksa…';$('lerr').innerHTML='';
     api('login',f.u.value,f.p.value).then(function(r){
       S.token=r.token;saveTok(r.token);S.user=r.user;
-      closeForm();renderAuth();toast('Selamat datang, '+r.user.nama);go(S.tab);
+      closeForm();renderAuth();toast('Selamat datang, '+r.user.nama);go(S.tab);prefetchAll();
     }).catch(function(err){
       b.disabled=false;b.textContent='Masuk';
       $('lerr').innerHTML='<div class="alert bad">'+esc(err&&err.message?err.message:err)+'</div>';
